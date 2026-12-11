@@ -50,7 +50,7 @@ def klipper(**printer_changes):
             "extruder": {"nozzle_diameter": 0.4, "max_temp": 300.0, "min_extrude_temp": 170.0,
                          "max_extrude_cross_section": 0.64},
             "heater_bed": {"max_temp": 120.0},
-            "gcode_macro print_start": {"gcode": "G28"},
+            "gcode_macro print_start": {"gcode": "M190 S{params.BED|default(60)}\nG28"},
             "gcode_macro print_end": {"gcode": "M84"},
         },
         "toolhead": {"axis_minimum": [0.0, 0.0, -2.0, 0.0], "axis_maximum": [235.0, 235.0, 250.0, 0.0]},
@@ -100,6 +100,66 @@ class ChecksTest(unittest.TestCase):
     def test_firmware_retraction_without_section(self):
         snap = orca_values(use_firmware_retraction="1")
         self.assertEqual(by_id(ks.build_report(snap, klipper()))["fwretract"]["level"], "error")
+
+    def test_start_macro_missing_temperature(self):
+        kl = klipper()
+        kl["settings"]["gcode_macro print_start"]["gcode"] = (
+            "M190 S{params.BED|default(60)}\nM109 S{params.EXTRUDER|default(210)}")
+        item = by_id(ks.build_report(orca_values(), kl))["startparams"]
+        self.assertEqual(item["level"], "warn")
+        self.assertIn("EXTRUDER", item["detail"])
+
+    def test_start_macro_ignores_sent_value(self):
+        snap = orca_values(machine_start_gcode="PRINT_START BED_TEMP=60 EXTRUDER_TEMP=210")
+        kl = klipper()
+        kl["settings"]["gcode_macro print_start"]["gcode"] = "M190 S{params.BED|default(60)}"
+        item = by_id(ks.build_report(snap, kl))["startparams"]
+        self.assertEqual(item["level"], "warn")
+        self.assertIn("BED_TEMP", item["detail"])
+
+    def test_start_macro_forwarding_rawparams(self):
+        snap = orca_values(machine_start_gcode="PRINT_START BED=60 EXTRUDER=210")
+        kl = klipper()
+        kl["settings"]["gcode_macro print_start"]["gcode"] = "_REAL_START {rawparams}"
+        kl["settings"]["gcode_macro _real_start"] = {
+            "gcode": "M190 S{params.BED}\nM109 S{params.EXTRUDER}"}
+        kl["objects"].append("gcode_macro _REAL_START")
+        self.assertEqual(by_id(ks.build_report(snap, kl))["startparams"]["level"], "ok")
+
+    def test_retraction_macro_and_wipe(self):
+        snap = orca_values(use_firmware_retraction="1", wipe=["1"], retraction_length=["0.8"])
+        kl = klipper()
+        kl["objects"] += ["firmware_retraction", "gcode_macro _SETUP"]
+        kl["settings"]["firmware_retraction"] = {"retract_length": 0.8}
+        kl["settings"]["gcode_macro print_start"]["gcode"] += "\n_SETUP"
+        kl["settings"]["gcode_macro _setup"] = {"gcode": "SET_RETRACTION RETRACT_SPEED=30"}
+        item = by_id(ks.build_report(snap, kl))["fwretract"]
+        self.assertEqual(item["level"], "warn")
+        self.assertIn("_SETUP", item["detail"])
+        self.assertIn("Wipe", item["detail"])
+
+    def test_pressure_advance_set_twice(self):
+        snap = orca_values(enable_pressure_advance=["1"], pressure_advance=["0.03"],
+                           machine_end_gcode="PRINT_END\nADAPTIVE_PA")
+        kl = klipper()
+        kl["settings"]["gcode_macro adaptive_pa"] = {"gcode": "SET_PRESSURE_ADVANCE ADVANCE=0.04"}
+        kl["objects"].append("gcode_macro ADAPTIVE_PA")
+        self.assertEqual(by_id(ks.build_report(snap, kl))["pa"]["level"], "warn")
+        alone = by_id(ks.build_report(snap, klipper()))
+        self.assertNotIn("pa", {k for k, i in alone.items() if i["level"] == "warn"})
+
+    def test_new_checks_stay_quiet_when_unused(self):
+        items = by_id(ks.build_report(orca_values(), klipper()))
+        self.assertNotIn("pa", items)        # pressure advance off in the filament
+        self.assertNotIn("fwretract", items)  # firmware retraction off
+
+    def test_start_macro_skips_helpers(self):
+        snap = orca_values(machine_start_gcode="SET_PRINT_STATS_INFO TOTAL_LAYER=5\nPRINT_START BED=60")
+        kl = klipper()
+        kl["settings"]["gcode_macro set_print_stats_info"] = {"gcode": "{params.TOTAL_LAYER}"}
+        kl["objects"].append("gcode_macro SET_PRINT_STATS_INFO")
+        item = by_id(ks.build_report(snap, kl))["startparams"]
+        self.assertTrue(item["orca"].startswith("PRINT_START"))
 
     def test_temperature_limits(self):
         hot = orca_values(nozzle_temperature=["305"])

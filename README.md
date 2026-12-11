@@ -17,6 +17,8 @@ Here is what goes wrong when they don't match Klipper:
 | Machine acceleration 20000 | `max_accel: 3500` | Klipper takes the accelerations in the G-code as they are, so the printer runs faster than you tuned it. |
 | Jerk 0 | `square_corner_velocity: 5` | Orca's time estimate assumes the head stops at every corner, so it runs far too long. |
 | Start G-code `START_PRINT` | Only `PRINT_START` exists | The macro is skipped as an unknown command. With the Klipper flavor, Orca adds no heating commands of its own, so the printer stays cold. |
+| `PRINT_START BED=60` | The macro also reads `EXTRUDER` | The nozzle heats to the macro's default, not to the filament's temperature. |
+| Firmware retraction on, Wipe on | A macro runs `SET_RETRACTION` | Orca's retraction settings and its wipe are silently lost, and the prints string. |
 
 ## What it checks
 
@@ -33,9 +35,11 @@ Here is what goes wrong when they don't match Klipper:
 | Line width × layer height | `[extruder] max_extrude_cross_section` | explains |
 | Nozzle temperatures | `min_extrude_temp`, `max_temp` (including a too-small margin) | explains |
 | Bed temperature for the selected plate | `[heater_bed] max_temp` | explains |
-| Firmware retraction (G10/G11) | `[firmware_retraction]`, and `retract_length` set or set by a macro | explains |
+| Start macro parameters (`BED`, `EXTRUDER`, … sent by the start G-code) | the parameters the macro really reads, following `{rawparams}` hand-offs | explains |
+| Firmware retraction (G10/G11) | `[firmware_retraction]`, `retract_length`, macros that run `SET_RETRACTION`, and Orca's wipe (lost with G10) | explains |
+| Pressure advance in the filament preset | `[extruder] pressure_advance`, and macros that run `SET_PRESSURE_ADVANCE` | explains |
 | Exclude objects | `[exclude_object]` | ✔ (turns it on in Orca) |
-| Commands in the start, end, layer-change, pause and filament G-code | Klipper's command and macro list | explains |
+| Commands in the start, end, layer-change, extrusion-role, pause and filament G-code | Klipper's command and macro list | explains |
 | G-code thumbnails | formats Moonraker can read | ✔ |
 | Process speeds above `max_velocity` | `[printer] max_velocity` | explains |
 

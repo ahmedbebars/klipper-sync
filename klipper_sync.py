@@ -6,7 +6,7 @@
 # name = "Klipper Sync"
 # description = "Checks the selected printer profile against the real Klipper printer over Moonraker, flags the settings that stop prints or skew time estimates, and fixes them in one click."
 # author = "Ahmed Bebars"
-# version = "0.1.0"
+# version = "0.2.0"
 # ///
 """Klipper Sync for OrcaSlicer.
 
@@ -21,7 +21,9 @@ what does not match:
   * temperatures outside Klipper's min_extrude_temp / max_temp,
   * line width x layer height above max_extrude_cross_section,
   * G10/G11 retraction without [firmware_retraction], object labels without [exclude_object],
-  * custom G-code commands (PRINT_START and friends) that Klipper does not know.
+  * custom G-code commands (PRINT_START and friends) that Klipper does not know,
+  * start macro parameters the macro reads but Orca doesn't send (or sends under another name),
+  * macros that override Orca's retraction or pressure advance, and the wipe lost with G10.
 
 "Fix" writes Klipper's values into the preset. Nothing is saved until you save the preset in
 OrcaSlicer as usual.
@@ -43,7 +45,7 @@ try:
 except ImportError:  # running the checks outside OrcaSlicer (tests)
     orca = None
 
-VERSION = "0.1.0"
+VERSION = "0.2.0"
 HTTP_TIMEOUT = 6.0
 PERMISSION_WAIT = 90.0  # seconds to keep retrying while OrcaSlicer's permission prompt is open
 
@@ -115,6 +117,7 @@ GCODE_KEYS = [
     ("time_lapse_gcode", "Timelapse G-code"),
     ("template_custom_gcode", "Template custom G-code"),
     ("printing_by_object_gcode", "Between objects G-code"),
+    ("change_extrusion_role_gcode", "Change extrusion role G-code"),
     ("filament_start_gcode", "Filament start G-code"),
     ("filament_end_gcode", "Filament end G-code"),
 ]
@@ -127,7 +130,8 @@ SNAPSHOT_KEYS = sorted(set(
      "printable_height", "nozzle_diameter", "use_firmware_retraction", "default_bed_type",
      "curr_bed_type", "exclude_object", "layer_height", "initial_layer_print_height",
      "initial_layer_height", "line_width", "initial_layer_line_width", "default_jerk",
-     "nozzle_temperature", "nozzle_temperature_initial_layer", "thumbnails"]
+     "nozzle_temperature", "nozzle_temperature_initial_layer", "thumbnails", "wipe",
+     "retraction_length", "enable_pressure_advance", "pressure_advance"]
     + MACHINE_LIMIT_KEYS
     + [k for k, _, _ in PROCESS_ACCELS + TRAVEL_ACCELS]
     + [k for k, _ in PROCESS_SPEEDS + LINE_WIDTHS + GCODE_KEYS]
@@ -365,6 +369,94 @@ def extended_commands(text):
         if re.fullmatch(r"[A-Z_][A-Z0-9_]*", upper) and any(c.isalpha() for c in upper):
             found.append(upper)
     return found
+
+
+def macro_bodies(settings):
+    """{MACRO_NAME: gcode template} for every [gcode_macro] in printer.cfg."""
+    bodies = {}
+    for section, options in settings.items():
+        if section.startswith("gcode_macro ") and isinstance(options, dict):
+            bodies[section.split(" ", 1)[1].strip().upper()] = str(options.get("gcode", ""))
+    return bodies
+
+
+def reachable_macros(text, bodies, depth=8):
+    """Macros that the G-code text calls, directly or through other macros, in call order."""
+    seen = []
+    todo = [(cmd, 0) for cmd in extended_commands(text) if cmd in bodies]
+    while todo:
+        name, level = todo.pop(0)
+        if name in seen:
+            continue
+        seen.append(name)
+        if level < depth:
+            todo.extend((cmd, level + 1) for cmd in extended_commands(bodies[name])
+                        if cmd in bodies and cmd not in seen)
+    return seen
+
+
+def macros_using(names, bodies, word):
+    word = word.lower()
+    return [n for n in names if word in bodies.get(n, "").lower()]
+
+
+PARAM_RE = re.compile(r"params\.([A-Za-z_][A-Za-z0-9_]*)|params\[\s*['\"]([^'\"]+)['\"]\s*\]")
+ALL_PARAMS_RE = re.compile(r"for\s+\w+(?:\s*,\s*\w+)?\s+in\s+params\b|params\s*\.\s*(?:items|keys)\b|"
+                           r"params\s*\|")
+TEMP_PARAM_RE = re.compile(r"BED|EXTRUDER|HOTEND|NOZZLE|TEMP|CHAMBER")
+
+
+def macro_params(name, bodies, depth=4):
+    """(params the macro reads, True when it takes any parameter). Follows {rawparams} hand-offs
+    to the macros it forwards its parameters to."""
+    read, takes_any, todo, seen = set(), False, [(name, 0)], set()
+    while todo:
+        current, level = todo.pop(0)
+        if current in seen or current not in bodies:
+            continue
+        seen.add(current)
+        body = bodies[current]
+        for a, b in PARAM_RE.findall(body):
+            read.add((a or b).upper())
+        if ALL_PARAMS_RE.search(body):
+            takes_any = True
+        if level < depth:
+            for line in body.splitlines():
+                if "rawparams" in line:
+                    words = line.split(";", 1)[0].split()
+                    if words and words[0].upper() in bodies:
+                        todo.append((words[0].upper(), level + 1))
+    return read, takes_any
+
+
+def call_args(text, name):
+    """NAME=value arguments on the first line of text that calls macro name."""
+    for line in text.splitlines():
+        line = line.split(";", 1)[0].strip()
+        words = line.split()
+        if words and words[0].upper() == name:
+            args = {}
+            for word in words[1:]:
+                if "=" in word:
+                    key, value = word.split("=", 1)
+                    args[key.strip().upper()] = value.strip()
+            return args
+    return None
+
+
+def pick_start_macro(text, bodies):
+    """The macro that starts the print: the one Orca hands the most temperatures to, else the
+    first macro with START in its name. Helpers such as SET_PRINT_STATS_INFO are skipped."""
+    best, best_score = None, 0
+    for cmd in extended_commands(text):
+        if cmd not in bodies:
+            continue
+        score = sum(1 for p in (call_args(text, cmd) or {}) if TEMP_PARAM_RE.search(p))
+        if score > best_score:
+            best, best_score = cmd, score
+    if best:
+        return best
+    return next((c for c in extended_commands(text) if c in bodies and "START" in c), None)
 
 
 def build_report(snap, kl):
@@ -649,7 +741,44 @@ def build_report(snap, kl):
                 add("bedtemp", "ok", "Bed temperature", "%s °C (%s)" % (fmt(hi), bed_type),
                     "max_temp %s" % fmt(k_bmax))
 
+    # --- Macros Orca's G-code reaches ------------------------------------------------------------------
+    bodies = macro_bodies(settings)
+    orca_gcode = "\n".join(gcode_text(v.get(key)) for key, _ in GCODE_KEYS)
+    reached = reachable_macros(orca_gcode, bodies)
+
+    # --- Start macro parameters ----------------------------------------------------------------------
+    start_text = gcode_text(v.get("machine_start_gcode"))
+    start_macro = pick_start_macro(start_text, bodies)
+    if start_macro:
+        args = call_args(start_text, start_macro) or {}
+        read, takes_any = macro_params(start_macro, bodies)
+        sent = sorted(args)
+        missing = sorted(p for p in read if TEMP_PARAM_RE.search(p) and p not in args)
+        ignored = [] if takes_any else sorted(
+            p for p in args if TEMP_PARAM_RE.search(p) and p not in read)
+        renamed = (" Orca does send %s, which the macro never reads: probably the same value "
+                   "under another name." % ", ".join(ignored)) if ignored else ""
+        orca_txt = "%s %s" % (start_macro, " ".join("%s=…" % p for p in sent)) if sent \
+            else start_macro + " (no parameters)"
+        kl_txt = "reads " + ", ".join(sorted(read)) if read else "reads no parameters"
+        if missing:
+            add("startparams", "warn", "Start macro doesn't get its temperatures", orca_txt,
+                kl_txt,
+                "%s reads %s, but Orca's start G-code doesn't send %s, so the macro falls back "
+                "to its own default and heats to that instead of the filament's temperature. "
+                "Add %s to the %s line in the machine start G-code.%s"
+                % (start_macro, ", ".join(missing), "it" if len(missing) == 1 else "them",
+                   " ".join("%s=[…]" % p for p in missing), start_macro, renamed))
+        elif ignored:
+            add("startparams", "warn", "Start macro ignores what Orca sends", orca_txt, kl_txt,
+                "Orca sends %s, but %s never reads %s (a different name or a typo?), so those "
+                "values are lost." % (", ".join(ignored), start_macro,
+                                      "it" if len(ignored) == 1 else "them"))
+        elif read or sent:
+            add("startparams", "ok", "Start macro parameters", orca_txt, kl_txt)
+
     # --- Firmware retraction -------------------------------------------------------------------------
+    retract_macros = macros_using(reached, bodies, "set_retraction")
     if truthy(v.get("use_firmware_retraction")):
         if "firmware_retraction" not in objects:
             add("fwretract", "error", "G10/G11 retraction without [firmware_retraction]",
@@ -658,21 +787,63 @@ def build_report(snap, kl):
                 "and ignores them, so nothing retracts (stringing, blobs). Add "
                 "[firmware_retraction] to printer.cfg or turn off \"Use firmware retraction\".")
         else:
-            length = num(settings.get("firmware_retraction", {}).get("retract_length"))
-            orca_gcode = "\n".join(gcode_text(v.get(key)) for key, _ in GCODE_KEYS)
-            set_later = "set_retraction" in orca_gcode.lower() or macro_uses(settings,
-                                                                              "set_retraction")
-            if length is not None and length <= 0 and set_later:
-                add("fwretract", "ok", "Firmware retraction", "on",
-                    "set by SET_RETRACTION in a macro")
-            elif length is not None and length <= 0:
+            fw = settings.get("firmware_retraction", {})
+            length = num(fw.get("retract_length"))
+            set_later = "set_retraction" in orca_gcode.lower() or bool(retract_macros) \
+                or macro_uses(settings, "set_retraction")
+            notes = []
+            if retract_macros:
+                notes.append("%s change%s the retraction with SET_RETRACTION while printing, so "
+                             "Klipper's values come from %s, not from printer.cfg or Orca."
+                             % (", ".join(retract_macros), "s" if len(retract_macros) == 1 else "",
+                                "that macro" if len(retract_macros) == 1 else "those macros"))
+            if any(truthy(w) for w in as_list(v.get("wipe"))):
+                notes.append("Orca's \"Wipe while retracting\" can't work with firmware "
+                             "retraction: G10 retracts in place, so the nozzle no longer wipes "
+                             "and may leave blobs and strings.")
+            o_len = first(v, "retraction_length")
+            if o_len is not None and not retract_macros:
+                notes.append("Orca's retraction length (%s mm) isn't used; Klipper retracts "
+                             "%s mm." % (fmt(o_len), fmt(length)))
+            if length is not None and length <= 0 and not set_later:
                 add("fwretract", "warn", "Firmware retraction length is 0",
                     "firmware retraction on", "retract_length 0",
                     "Klipper's [firmware_retraction] has retract_length 0, so G10 does "
                     "nothing until a macro sets it with SET_RETRACTION.")
+            elif retract_macros or any("Wipe" in n for n in notes):
+                wipe_lost = any("Wipe" in n for n in notes)
+                add("fwretract", "warn" if wipe_lost else "info",
+                    "Wipe is lost with firmware retraction" if wipe_lost
+                    else "Firmware retraction: who sets the values",
+                    "firmware retraction on",
+                    "SET_RETRACTION in " + ", ".join(retract_macros) if retract_macros
+                    else "retract_length %s mm" % fmt(length), " ".join(notes))
             else:
                 add("fwretract", "ok", "Firmware retraction", "on",
-                    "retract_length %s mm" % fmt(length))
+                    "retract_length %s mm" % fmt(length), " ".join(notes))
+
+    # --- Pressure advance ----------------------------------------------------------------------------
+    pa_on = any(truthy(x) for x in as_list(v.get("enable_pressure_advance")))
+    pa_macros = macros_using(reached, bodies, "set_pressure_advance")
+    k_pa = num(extruder.get("pressure_advance"))
+    if pa_on:
+        o_pa = first(v, "pressure_advance")
+        if pa_macros:
+            add("pa", "warn", "Two places set pressure advance",
+                "filament PA %s" % fmt(o_pa), "SET_PRESSURE_ADVANCE in " + ", ".join(pa_macros),
+                "The filament preset turns pressure advance on, and %s also set%s it while "
+                "printing. Whichever runs last wins, so the value can change during the print. "
+                "Keep one: turn off pressure advance in the filament preset, or take it out of "
+                "the macro." % (", ".join(pa_macros), "s" if len(pa_macros) == 1 else ""))
+        elif k_pa is not None and o_pa is not None and not same(k_pa, o_pa, 0.0005):
+            add("pa", "info", "Orca overrides printer.cfg's pressure advance",
+                "filament PA %s" % fmt(o_pa), "pressure_advance %s" % fmt(k_pa),
+                "With pressure advance on in the filament preset, Orca sends %s at the start "
+                "and Klipper uses it instead of printer.cfg's %s. That's fine if %s is the "
+                "tuned value for this filament." % (fmt(o_pa), fmt(k_pa), fmt(o_pa)))
+        else:
+            add("pa", "ok", "Pressure advance", "filament PA %s" % fmt(o_pa),
+                "pressure_advance %s" % fmt(k_pa))
 
     # --- Exclude objects --------------------------------------------------------------------------------
     if v.get("exclude_object") is not None:
